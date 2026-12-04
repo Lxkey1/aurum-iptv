@@ -445,31 +445,44 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
 
     data class SearchResult(val channels: List<Channel>, val movies: List<Movie>, val series: List<Series>)
 
-    fun search(term: String, limit: Int = 40): SearchResult {
-        val cleaned = term.trim().replace("\"", " ").replace("*", " ")
-        if (cleaned.length < 2) return SearchResult(emptyList(), emptyList(), emptyList())
+    private val searchWords = Regex("[\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}]*")
 
-        val tokens = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return SearchResult(emptyList(), emptyList(), emptyList())
-        val match = tokens.mapIndexed { i, t ->
-            if (i == tokens.lastIndex) "\"$t\"*" else "\"$t\""
-        }.joinToString(" ")
+    fun search(term: String, limit: Int = 40): SearchResult {
+        val tokens = searchWords.findAll(term).map { it.value }.toList()
+        if (tokens.sumOf { it.length } < 2) return SearchResult(emptyList(), emptyList(), emptyList())
+        // FTS4 expects each prefix wildcard inside the quotes.
+        val match = tokens.joinToString(" ") { "\"$it*\"" }
+        val queryText = tokens.joinToString(" ").lowercase()
 
         fun ids(kind: String): List<String> =
             readableDatabase.rawQuery(
-                """SELECT si.item_id FROM search_fts f
-                     JOIN search_item si ON si.id = f.docid
-                    WHERE search_fts MATCH ? AND si.kind = ? LIMIT ?""",
-                arrayOf(match, kind, limit.toString())
+                """SELECT DISTINCT si.item_id FROM search_fts f
+                     CROSS JOIN search_item si ON si.id = f.rowid
+                    WHERE search_fts MATCH ? AND si.kind = ?
+                      AND (si.kind <> 'live' OR NOT EXISTS (
+                        SELECT 1 FROM channel_pref p WHERE p.id = si.item_id AND p.hidden = 1
+                      ))
+                    LIMIT ?""",
+                arrayOf(match, kind, (limit * 4).coerceAtMost(400).toString())
             ).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
 
-        val hidden = readableDatabase.rawQuery("SELECT id FROM channel_pref WHERE hidden = 1", null)
-            .use { c -> buildSet<String> { while (c.moveToNext()) add(c.getString(0)) } }
+        fun <T> rank(matches: List<T>, name: (T) -> String): List<T> =
+            matches.map { item -> item to searchWords.findAll(name(item)).joinToString(" ") { it.value.lowercase() } }
+                .sortedWith(compareBy<Pair<T, String>> { (_, title) ->
+                    when {
+                        title == queryText -> 0
+                        title.startsWith(queryText) -> 1
+                        title.contains(queryText) -> 2
+                        else -> 3
+                    }
+                }.thenBy { it.second.length }.thenBy { it.second })
+                .take(limit)
+                .map { it.first }
 
         return SearchResult(
-            channels = channelsByIds(ids("live")).filter { it.streamId !in hidden },
-            movies = moviesByIds(ids("movie")),
-            series = seriesByIds(ids("series"))
+            channels = rank(channelsByIds(ids("live")), Channel::name),
+            movies = rank(moviesByIds(ids("movie")), Movie::name),
+            series = rank(seriesByIds(ids("series")), Series::name)
         )
     }
 

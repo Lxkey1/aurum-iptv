@@ -56,6 +56,7 @@
             android:launchMode="singleTask"
             android:resizeableActivity="false"
             android:screenOrientation="landscape"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Aurum">
 
             <!-- Shows up on the Fire TV / Android TV home row -->

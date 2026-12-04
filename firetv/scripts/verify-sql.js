@@ -123,13 +123,19 @@ check(
   (r) => r.length === 2
 );
 
-check(
-  'search joins fts to kind on docid',
-  `SELECT si.item_id FROM search_fts f JOIN search_item si ON si.id = f.rowid
-    WHERE search_fts MATCH ? AND si.kind = ? LIMIT ?`,
-  ['"sports"*', 'live', 40],
-  (r) => r.length === 2
-);
+db.exec(`
+  INSERT INTO search_item(id,kind,item_id) VALUES(5,'series','s1'),(6,'movie','m1'),(7,'live','c2');
+  INSERT INTO search_fts(rowid,name) VALUES(5,'The Matrix Files'),(6,'The Matrix'),(7,'Sports Hidden');
+`);
+const searchIds = src.match(/"""(SELECT DISTINCT si\.item_id[\s\S]+?LIMIT \?)"""/)[1];
+const prefix = (word) => ftsNote === 'fts4' ? `"${word}*"` : `"${word}"*`;
+const titleMatch = `${prefix('th')} ${prefix('mat')}`;
+check('partial title returns films without duplicates', searchIds, [titleMatch, 'movie', 40],
+  (r) => r.length === 1 && r[0].item_id === 'm1');
+check('partial title returns box sets', searchIds, [titleMatch, 'series', 40],
+  (r) => r.length === 1 && r[0].item_id === 's1');
+check('partial channel search excludes hidden channels', searchIds, [prefix('spo'), 'live', 40],
+  (r) => r.length === 2 && r.every((x) => x.item_id !== 'c2'));
 
 check('titleCount(movie)', 'SELECT COUNT(*) AS n FROM movie WHERE cat = ?', ['10'], (r) => r[0].n === 1);
 

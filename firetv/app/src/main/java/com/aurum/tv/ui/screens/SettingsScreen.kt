@@ -1,7 +1,5 @@
 package com.aurum.tv.ui.screens
 
-import android.content.ActivityNotFoundException
-
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,25 +15,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aurum.tv.data.AppUpdates
 import com.aurum.tv.data.XtreamClient
 import com.aurum.tv.ui.AppState
 import com.aurum.tv.ui.AurumIcons
+import com.aurum.tv.ui.GitHubUpdateState
 import com.aurum.tv.ui.components.*
 import com.aurum.tv.ui.theme.Aurum
 import com.aurum.tv.util.ExpiryTone
 import com.aurum.tv.util.expiryLabel
 import com.aurum.tv.util.formatCount
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
-import java.io.File
 
 private val USER_AGENTS = listOf(
     "VLC/3.0.20 LibVLC/3.0.20" to "VLC",
@@ -46,13 +37,11 @@ private val USER_AGENTS = listOf(
 )
 
 @Composable
-fun SettingsScreen(state: AppState, revision: Int) {
+fun SettingsScreen(state: AppState, revision: Int, updates: GitHubUpdateState) {
     val ui by state.ui.collectAsState()
     val prefs = state.prefs
     var settings by remember(revision) { mutableStateOf(prefs.settings) }
     var confirmSignOut by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    val updates = remember(context.applicationContext) { AppUpdates(context.applicationContext) }
 
     LazyColumn(
         contentPadding = PaddingValues(
@@ -71,7 +60,7 @@ fun SettingsScreen(state: AppState, revision: Int) {
             }
         }
 
-        item { AppUpdatesCard(updates) }
+        item { SettingsCard("GitHub updates", AurumIcons.Refresh) { GitHubUpdateActions(updates) } }
 
         // ------------------------------------------------------------ account
         item {
@@ -328,73 +317,6 @@ fun SettingsScreen(state: AppState, revision: Int) {
             },
             onDismiss = { confirmSignOut = false }
         )
-    }
-}
-
-@Composable
-private fun AppUpdatesCard(updates: AppUpdates) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var release by remember { mutableStateOf<AppUpdates.Release?>(null) }
-    var downloaded by remember { mutableStateOf<File?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Check GitHub for a newer version of Aurum TV.") }
-
-    SettingsCard("App updates", AurumIcons.Refresh) {
-        Text(
-            status, color = Aurum.Text3, style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-        )
-        Spacer(Modifier.height(12.dp))
-        TvButton(
-            release?.let { "Install version ${it.version}" } ?: "Check for updates",
-            icon = AurumIcons.Refresh
-        ) {
-            if (!busy) {
-                busy = true
-                scope.launch {
-                    try {
-                        val available = release
-                        when {
-                            available == null -> {
-                                status = "Checking GitHub…"
-                                release = updates.check()
-                                status = release?.let { "Version ${it.version} is available." }
-                                    ?: "Aurum TV is up to date."
-                            }
-                            !updates.canInstall() -> {
-                                status = "Allow Aurum TV to install apps in Fire TV Settings, then select Install again."
-                                try {
-                                    context.startActivity(updates.installationSettings())
-                                } catch (_: ActivityNotFoundException) {
-                                    // Some Fire OS versions expose this switch only in the settings app.
-                                }
-                            }
-                            else -> {
-                                val apk = downloaded?.takeIf(File::isFile) ?: run {
-                                    status = "Downloading update…"
-                                    updates.download(available) { percent ->
-                                        status = if (percent == 100) "Verifying update…" else "Downloading update… $percent%"
-                                    }.also { downloaded = it }
-                                }
-                                context.startActivity(updates.installIntent(apk))
-                                status = "Confirm the update in the system installer."
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: AppUpdates.UpdateError) {
-                        status = error.message.orEmpty()
-                    } catch (_: ActivityNotFoundException) {
-                        status = "The system installer is unavailable on this device."
-                    } catch (_: Exception) {
-                        status = "Couldn’t complete the update. Try again."
-                    } finally {
-                        busy = false
-                    }
-                }
-            }
-        }
     }
 }
 

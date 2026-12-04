@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aurum.tv.ui.components.LoadingState
 import com.aurum.tv.ui.components.onFocusChangedCompat
 import com.aurum.tv.ui.player.PlayerScreen
@@ -47,6 +48,9 @@ private val NAV = listOf(
 fun AurumRoot(state: AppState, onExit: () -> Unit) {
     val ui by state.ui.collectAsState()
     val playback by state.playback.collectAsState()
+    val updates: GitHubUpdateState = viewModel()
+    val updateUi by updates.ui.collectAsState()
+    LaunchedEffect(updates) { updates.checkAtLaunch() }
 
     // The player owns the whole screen and its own key handling.
     if (playback != null) {
@@ -60,7 +64,7 @@ fun AurumRoot(state: AppState, onExit: () -> Unit) {
     when (val screen = ui.screen) {
         is Screen.Boot -> LoadingState(ui.loadingText.ifEmpty { "Starting Aurum…" })
 
-        is Screen.Login -> LoginScreen(state, ui.error, ui.loading)
+        is Screen.Login -> LoginScreen(state, ui.error, ui.loading) { updates.showDialog(true) }
 
         else -> Row(Modifier.fillMaxSize().background(Aurum.Base)) {
             Sidebar(state, ui)
@@ -72,7 +76,7 @@ fun AurumRoot(state: AppState, onExit: () -> Unit) {
                     is Screen.Movies -> MoviesScreen(state, ui)
                     is Screen.SeriesList -> SeriesScreen(state, ui.revision)
                     is Screen.Search -> SearchScreen(state, ui.revision)
-                    is Screen.Settings -> SettingsScreen(state, ui.revision)
+                    is Screen.Settings -> SettingsScreen(state, ui.revision, updates)
                     is Screen.MovieDetail -> MovieDetailScreen(state, screen.movie)
                     is Screen.SeriesDetail -> SeriesDetailScreen(state, screen.series)
                     else -> Unit
@@ -80,6 +84,8 @@ fun AurumRoot(state: AppState, onExit: () -> Unit) {
             }
         }
     }
+
+    if (updateUi.showDialog) GitHubUpdateDialog(updates)
 
     // transient messages
     ui.toast?.let { message ->

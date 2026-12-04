@@ -1,9 +1,12 @@
 package com.aurum.tv.ui.screens
 
+import android.database.sqlite.SQLiteException
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -12,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.aurum.tv.data.CatalogueDb
+import com.aurum.tv.data.Programme
 import com.aurum.tv.ui.AppState
 import com.aurum.tv.ui.AurumIcons
 import com.aurum.tv.ui.components.*
@@ -19,30 +23,46 @@ import com.aurum.tv.ui.theme.Aurum
 import com.aurum.tv.util.dayLabel
 import com.aurum.tv.util.tidyChannelName
 import com.aurum.tv.util.timeOfDay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+private enum class SearchFilter(val label: String) {
+    ALL("All"), FILMS("Films"), BOX_SETS("Box sets"), LIVE("Live TV"), GUIDE("TV guide");
+
+    fun includes(type: SearchFilter) = this == ALL || this == type
+}
 
 @Composable
 fun SearchScreen(state: AppState, revision: Int) {
     var query by rememberSaveable { mutableStateOf(state.ui.value.searchQuery) }
+    var filter by rememberSaveable { mutableStateOf(SearchFilter.ALL) }
     val repo = state.repo
-    val needle = query.trim().lowercase()
+    val needle = query.trim()
+    val syncing = state.ui.value.syncing
 
-    // One FTS query across channels, films and box sets rather than three scans.
-    var results by remember { mutableStateOf(CatalogueDb.SearchResult(emptyList(), emptyList(), emptyList())) }
-    var programmes by remember { mutableStateOf<List<Pair<String, com.aurum.tv.data.Programme>>>(emptyList()) }
+    var results by remember(needle) { mutableStateOf<CatalogueDb.SearchResult?>(null) }
+    var programmes by remember(needle) { mutableStateOf<List<Pair<String, Programme>>>(emptyList()) }
+    var failed by remember(needle) { mutableStateOf(false) }
+    var guideLoading by remember(needle) { mutableStateOf(true) }
 
     LaunchedEffect(needle, revision) {
-        if (needle.length < 2) {
-            results = CatalogueDb.SearchResult(emptyList(), emptyList(), emptyList())
-            programmes = emptyList()
-        } else {
-            results = repo.search(query.trim(), 40)
-            programmes = repo.epg.search(query.trim(), 40)
+        if (needle.length < 2) return@LaunchedEffect
+        delay(200)
+        try {
+            results = repo.search(needle, 40)
+            failed = false
+        } catch (_: SQLiteException) {
+            failed = true
         }
+        programmes = withContext(Dispatchers.Default) { repo.epg.search(needle, 40) }
+        guideLoading = false
     }
 
-    val channels = results.channels
-    val movies = results.movies
-    val series = results.series
+    val channels = if (filter.includes(SearchFilter.LIVE)) results?.channels.orEmpty() else emptyList()
+    val movies = if (filter.includes(SearchFilter.FILMS)) results?.movies.orEmpty() else emptyList()
+    val series = if (filter.includes(SearchFilter.BOX_SETS)) results?.series.orEmpty() else emptyList()
+    val guide = if (filter.includes(SearchFilter.GUIDE)) programmes else emptyList()
 
     LazyColumn(
         contentPadding = PaddingValues(
@@ -59,7 +79,7 @@ fun SearchScreen(state: AppState, revision: Int) {
                 Text("Search", color = Aurum.Text, style = MaterialTheme.typography.headlineLarge)
                 Spacer(Modifier.height(14.dp))
                 TvTextField(
-                    label = "Find anything on your line",
+                    label = "Title, channel or programme",
                     value = query,
                     onValueChange = {
                         query = it
@@ -69,6 +89,15 @@ fun SearchScreen(state: AppState, revision: Int) {
                     keyboardType = KeyboardType.Text,
                     modifier = Modifier.widthIn(max = 900.dp)
                 )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    SearchFilter.entries.forEach { option ->
+                        TvChip(option.label, selected = filter == option) { filter = option }
+                    }
+                }
             }
         }
 
@@ -77,41 +106,27 @@ fun SearchScreen(state: AppState, revision: Int) {
                 EmptyState(
                     AurumIcons.Search,
                     "Search your whole line",
-                    "Type at least two characters to search live channels, films, box sets and everything coming up in the TV guide.",
+                    "Results appear as you type two or more characters.",
                     modifier = Modifier.height(340.dp)
                 )
             }
             return@LazyColumn
         }
 
-        val total = channels.size + movies.size + series.size + programmes.size
+        val total = channels.size + movies.size + series.size + guide.size
         if (total == 0) {
             item {
-                EmptyState(
-                    AurumIcons.Search,
-                    "No matches",
-                    "Nothing on this line matches “$query”. Try a shorter or differently spelled term.",
-                    modifier = Modifier.height(340.dp)
-                )
+                when {
+                    failed && filter != SearchFilter.GUIDE ->
+                        EmptyState(AurumIcons.Search, "Search unavailable", "Edit the search to try again.")
+                    (filter != SearchFilter.GUIDE && results == null) ||
+                        (filter.includes(SearchFilter.GUIDE) && guideLoading) ->
+                        LoadingState("Searching…", modifier = Modifier.height(340.dp))
+                    syncing -> EmptyState(AurumIcons.Search, "Catalogue still loading", "More matches may appear as the import finishes.")
+                    else -> EmptyState(AurumIcons.Search, "No matches", "Try a shorter or differently spelled title.")
+                }
             }
             return@LazyColumn
-        }
-
-        if (channels.isNotEmpty()) {
-            item { SectionHeader("Live channels · ${channels.size}") }
-            items(channels, key = { "chan-${it.streamId}" }) { channel ->
-                val nowNext = remember(channel.streamId) { repo.epg.nowNext(channel.streamId) }
-                ChannelRow(
-                    number = channel.number,
-                    name = tidyChannelName(channel.name),
-                    logoUrl = channel.logo,
-                    nowTitle = nowNext.now?.title,
-                    nowProgress = 0f,
-                    nowUntil = nowNext.now?.let { timeOfDay(it.end) },
-                    favourite = state.prefs.isFavourite("live", channel.streamId),
-                    onClick = { state.playChannel(channel, channels.map { c -> c.streamId }) }
-                )
-            }
         }
 
         if (movies.isNotEmpty()) {
@@ -136,9 +151,26 @@ fun SearchScreen(state: AppState, revision: Int) {
             }
         }
 
-        if (programmes.isNotEmpty()) {
-            item { SectionHeader("Coming up in the guide · ${programmes.size}") }
-            items(programmes, key = { "prog-${it.first}-${it.second.start}" }) { (streamId, programme) ->
+        if (channels.isNotEmpty()) {
+            item { SectionHeader("Live channels · ${channels.size}") }
+            items(channels, key = { "chan-${it.streamId}" }) { channel ->
+                val nowNext = remember(channel.streamId) { repo.epg.nowNext(channel.streamId) }
+                ChannelRow(
+                    number = channel.number,
+                    name = tidyChannelName(channel.name),
+                    logoUrl = channel.logo,
+                    nowTitle = nowNext.now?.title,
+                    nowProgress = 0f,
+                    nowUntil = nowNext.now?.let { timeOfDay(it.end) },
+                    favourite = state.prefs.isFavourite("live", channel.streamId),
+                    onClick = { state.playChannel(channel, channels.map { c -> c.streamId }) }
+                )
+            }
+        }
+
+        if (guide.isNotEmpty()) {
+            item { SectionHeader("Coming up in the guide · ${guide.size}") }
+            items(guide, key = { "prog-${it.first}-${it.second.start}" }) { (streamId, programme) ->
                 val channel = remember(streamId) { repo.db.channel(streamId) }
                 ChannelRow(
                     number = channel?.number ?: 0,

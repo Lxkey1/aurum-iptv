@@ -42,7 +42,7 @@ import com.aurum.tv.ui.components.onFocusChangedCompat
 import com.aurum.tv.ui.theme.Aurum
 
 @Composable
-fun LoginScreen(state: AppState, error: String?, busy: Boolean) {
+fun LoginScreen(state: AppState, error: String?, busy: Boolean, onUpdates: () -> Unit) {
     var server by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -235,6 +235,8 @@ fun LoginScreen(state: AppState, error: String?, busy: Boolean) {
             )
 
             Spacer(Modifier.height(22.dp))
+            TvButton("GitHub updates", icon = AurumIcons.Refresh, onClick = onUpdates)
+            Spacer(Modifier.height(16.dp))
             Text(
                 "Aurum is a player only. It does not provide, host or resell any channels — you need your own subscription from a provider.",
                 color = Aurum.Text4,

@@ -121,9 +121,11 @@ Find the IP under **Settings → My Fire TV → About → Network**, and enable 
 
 ### Updating on Fire TV
 
-In Aurum TV, open **Settings → App updates → Check for updates**. Choose **Install version** when a newer release is available, then confirm in the Fire TV installer. If Fire TV asks for permission, allow **Aurum TV** under **Install unknown apps**, return to Aurum TV and select **Install version** again.
+Aurum TV checks GitHub Releases at launch and shows a prompt if a newer APK is available. To check again, open **Settings → GitHub updates → Check for app updates**. GitHub updates are also available from the sign-in screen.
 
-Builds without the **App updates** card need a one-time sideload of a newer APK. In-place updates require the same signing key as the installed app.
+Choose **Install** when a newer release is available, then confirm in the Fire TV installer. If Fire TV asks for permission, allow **Aurum TV** under **Install unknown apps**, return to Aurum TV and select **Install** again.
+
+Builds without an in-app update option need a one-time sideload of a newer APK. In-place updates require the same signing key as the installed app.
 
 ### Building it yourself
 
