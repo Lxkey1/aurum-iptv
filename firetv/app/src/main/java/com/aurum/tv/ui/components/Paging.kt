@@ -3,6 +3,7 @@ package com.aurum.tv.ui.components
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 
@@ -19,8 +20,8 @@ class PagedList<T>(
     private val fetch: suspend (offset: Int, limit: Int) -> List<T>,
     private val count: suspend () -> Int
 ) {
-    var items by mutableStateOf<List<T>>(emptyList())
-        private set
+    private val loadedItems = mutableStateListOf<T>()
+    val items: List<T> get() = loadedItems
     var total by mutableIntStateOf(0)
         private set
     var loading by mutableStateOf(false)
@@ -29,23 +30,35 @@ class PagedList<T>(
         private set
 
     private var offset = 0
+    private var lastSourceVersion by mutableIntStateOf(0)
+    var initialized by mutableStateOf(false)
+        private set
 
-    suspend fun reset() {
+    suspend fun reset(sourceVersion: Int) {
         offset = 0
         exhausted = false
-        items = emptyList()
-        total = runCatching { count() }.getOrDefault(0)
-        loadMore()
+        loadedItems.clear()
+        initialized = true
+        loadMore(sourceVersion)
+        total = try { count() } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { 0 }
     }
 
-    suspend fun loadMore() {
-        if (loading || exhausted) return
+    fun canLoad(sourceVersion: Int): Boolean =
+        initialized && !loading && (!exhausted || lastSourceVersion != sourceVersion)
+
+    suspend fun loadMore(sourceVersion: Int = 0) {
+        if (!canLoad(sourceVersion)) return
         loading = true
         try {
-            val page = runCatching { fetch(offset, pageSize) }.getOrDefault(emptyList())
-            if (page.size < pageSize) exhausted = true
+            val page = try { fetch(offset, pageSize) } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { emptyList() }
+            lastSourceVersion = sourceVersion
+            exhausted = page.size < pageSize
             if (page.isNotEmpty()) {
-                items = items + page
+                loadedItems.addAll(page)
                 offset += page.size
             }
         } finally {
@@ -58,11 +71,12 @@ class PagedList<T>(
 fun <T> rememberPagedList(
     vararg keys: Any?,
     pageSize: Int = 60,
+    sourceVersion: Int = 0,
     count: suspend () -> Int,
     fetch: suspend (offset: Int, limit: Int) -> List<T>
 ): PagedList<T> {
     val paged = remember(*keys) { PagedList(pageSize, fetch, count) }
-    LaunchedEffect(paged) { paged.reset() }
+    LaunchedEffect(paged) { paged.reset(sourceVersion) }
     return paged
 }
 
@@ -78,11 +92,13 @@ fun LazyListState.PageWhenNearEnd(paged: PagedList<*>, threshold: Int = 12) {
 }
 
 @Composable
-fun LazyGridState.PageWhenNearEnd(paged: PagedList<*>, threshold: Int = 18) {
+fun LazyGridState.PageWhenNearEnd(paged: PagedList<*>, sourceVersion: Int = 0, threshold: Int = 18) {
+    val currentVersion by rememberUpdatedState(sourceVersion)
     LaunchedEffect(this, paged) {
-        snapshotFlow { layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
-            .distinctUntilChanged()
-            .filter { it >= paged.items.size - threshold }
-            .collect { paged.loadMore() }
+        snapshotFlow {
+            val version = currentVersion
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            version.takeIf { lastVisible >= paged.items.size - threshold && paged.canLoad(version) }
+        }.collect { version -> if (version != null) paged.loadMore(version) }
     }
 }

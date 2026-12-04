@@ -5,7 +5,6 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,7 +69,7 @@ fun AurumRoot(state: AppState, onExit: () -> Unit) {
                     is Screen.Home -> HomeScreen(state, ui.revision)
                     is Screen.Live -> LiveScreen(state, ui.revision)
                     is Screen.Guide -> GuideScreen(state, ui.revision)
-                    is Screen.Movies -> MoviesScreen(state, ui.revision)
+                    is Screen.Movies -> MoviesScreen(state, ui)
                     is Screen.SeriesList -> SeriesScreen(state, ui.revision)
                     is Screen.Search -> SearchScreen(state, ui.revision)
                     is Screen.Settings -> SettingsScreen(state, ui.revision)
@@ -246,7 +245,6 @@ private fun NavRow(
                 }
             )
             .onFocusChangedCompat { focused = it }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 13.dp)
     ) {

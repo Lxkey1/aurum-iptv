@@ -21,7 +21,7 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
 
     companion object {
         private const val NAME = "catalogue.db"
-        private const val VERSION = 1
+        private const val VERSION = 2
 
         const val ALL = "__all__"
         const val FAVOURITES = "__fav__"
@@ -64,6 +64,7 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
         db.execSQL("CREATE INDEX ix_movie_cat ON movie(cat)")
         db.execSQL("CREATE INDEX ix_movie_added ON movie(added DESC)")
         db.execSQL("CREATE INDEX ix_movie_rating ON movie(rating DESC)")
+        createFilmSortIndexes(db)
         db.execSQL("CREATE INDEX ix_series_cat ON series(cat)")
         db.execSQL("CREATE INDEX ix_series_mod ON series(modified DESC)")
 
@@ -90,18 +91,7 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // The catalogue is a cache of the provider; the cheapest correct upgrade
-        // is to drop and re-sync. User overrides are preserved across it.
-        val prefs = readAllPrefs(db)
-        val groups = readAllGroups(db)
-        for (t in listOf("meta", "category", "channel", "movie", "series", "search_item", "search_fts")) {
-            db.execSQL("DROP TABLE IF EXISTS $t")
-        }
-        db.execSQL("DROP TABLE IF EXISTS channel_pref")
-        db.execSQL("DROP TABLE IF EXISTS channel_group")
-        db.execSQL("DROP TABLE IF EXISTS channel_group_member")
-        onCreate(db)
-        restorePrefs(db, prefs, groups)
+        if (oldVersion < 2) createFilmSortIndexes(db)
     }
 
     // -------------------------------------------------------------- ingest
@@ -110,14 +100,14 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
      * Streaming ingest.
      *
      * The caller feeds rows in as they are parsed off the socket, so the whole
-     * provider document is never resident. One transaction for the lot.
+     * provider document is never resident.
      */
-    inner class Ingest(private val db: SQLiteDatabase) {
+    inner class Ingest(private val db: SQLiteDatabase, progressive: Boolean) {
         private val channelStmt: SQLiteStatement = db.compileStatement(
             "INSERT OR REPLACE INTO channel(id,name,num,logo,cat,epg_id,archive,added) VALUES(?,?,?,?,?,?,?,?)"
         )
         private val movieStmt: SQLiteStatement = db.compileStatement(
-            "INSERT OR REPLACE INTO movie(id,name,cover,rating,year,cat,ext,added,genre,plot) VALUES(?,?,?,?,?,?,?,?,?,?)"
+            "INSERT OR ${if (progressive) "IGNORE" else "REPLACE"} INTO movie(id,name,cover,rating,year,cat,ext,added,genre,plot) VALUES(?,?,?,?,?,?,?,?,?,?)"
         )
         private val seriesStmt: SQLiteStatement = db.compileStatement(
             "INSERT OR REPLACE INTO series(id,name,cover,rating,year,cat,modified,genre,plot) VALUES(?,?,?,?,?,?,?,?,?)"
@@ -182,7 +172,7 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
             movieStmt.bindLong(8, m.addedAt)
             movieStmt.bindOrNull(9, m.genre)
             movieStmt.bindOrNull(10, m.plot)
-            movieStmt.executeInsert()
+            if (movieStmt.executeInsert() == -1L) return
             index("movie", m.streamId, m.name)
             movies++
         }
@@ -209,22 +199,37 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
     }
 
     /** Runs [block] against a fresh, empty catalogue inside one transaction. */
-    fun <T> replaceAll(block: (Ingest) -> T): T {
+    fun <T> replaceAll(block: (Ingest) -> T): T = writeCatalogue(reset = true, complete = true, block = block)
+
+    /** Commits a browsable batch without marking an unfinished import as reusable on startup. */
+    fun appendInitialFilms(reset: Boolean = false, block: (Ingest) -> Unit): Int =
+        writeCatalogue(reset = reset, complete = false) { ingest ->
+            block(ingest)
+            ingest.movies
+        }
+
+    fun finishInitialImport(block: (Ingest) -> Unit) = writeCatalogue(reset = false, complete = true, block = block)
+
+    private fun <T> writeCatalogue(reset: Boolean, complete: Boolean, block: (Ingest) -> T): T {
         val db = writableDatabase
-        db.beginTransaction()
-        val ingest = Ingest(db)
+        db.beginTransactionNonExclusive()
         try {
-            for (t in listOf("channel", "movie", "series", "category", "search_item", "search_fts")) {
-                db.execSQL("DELETE FROM $t")
+            if (reset) {
+                for (t in listOf("channel", "movie", "series", "category", "search_item", "search_fts")) {
+                    db.execSQL("DELETE FROM $t")
+                }
+                db.execSQL("DELETE FROM meta WHERE key='updatedAt'")
             }
-            val result = block(ingest)
-            db.execSQL("INSERT OR REPLACE INTO meta(key,value) VALUES('updatedAt', ?)", arrayOf(System.currentTimeMillis().toString()))
+            val ingest = Ingest(db, progressive = !complete)
+            val result = try { block(ingest) } finally { ingest.close() }
+            if (complete) {
+                db.execSQL("INSERT OR REPLACE INTO meta(key,value) VALUES('updatedAt', ?)", arrayOf(System.currentTimeMillis().toString()))
+            }
             db.setTransactionSuccessful()
             return result
         } finally {
-            ingest.close()
             db.endTransaction()
-            runCatching { db.execSQL("ANALYZE") }
+            if (complete) runCatching { db.execSQL("ANALYZE") }
         }
     }
 
@@ -260,16 +265,14 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
 
     // ------------------------------------------------------------- queries
 
-    fun categories(kind: String): List<CategoryCount> {
+    fun categories(kind: String, includeEmpty: Boolean = false): List<CategoryCount> {
         val table = when (kind) { "live" -> "channel"; "movie" -> "movie"; else -> "series" }
-        val hiddenClause =
-            if (kind == "live") "LEFT JOIN channel_pref p ON p.id = t.id AND COALESCE(p.hidden,0) = 0" else ""
         val sql =
             """SELECT c.id, c.name, COUNT(t.id) FROM category c
                  LEFT JOIN $table t ON t.cat = c.id
                  ${if (kind == "live") "LEFT JOIN channel_pref p ON p.id = t.id" else ""}
                 WHERE c.kind = ? ${if (kind == "live") "AND COALESCE(p.hidden,0) = 0" else ""}
-                GROUP BY c.id, c.name HAVING COUNT(t.id) > 0 ORDER BY c.ord"""
+                GROUP BY c.id, c.name ${if (includeEmpty) "" else "HAVING COUNT(t.id) > 0"} ORDER BY c.ord"""
         return readableDatabase.rawQuery(sql, arrayOf(kind)).use { c ->
             buildList { while (c.moveToNext()) add(CategoryCount(c.getString(0), c.getString(1), c.getInt(2))) }
         }
@@ -362,10 +365,11 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
         val (where, args) = titleWhere(category, search)
         args.add(limit.toString()); args.add(offset.toString())
         val order = when (sort) {
-            "name" -> "name COLLATE NOCASE ASC"
-            "rating" -> "rating DESC"
-            "year" -> "year DESC"
-            else -> "added DESC"
+            "provider" -> "rowid ASC"
+            "name" -> "name COLLATE NOCASE ASC, rowid ASC"
+            "rating" -> "rating DESC, rowid ASC"
+            "year" -> "year DESC, rowid ASC"
+            else -> "added DESC, rowid ASC"
         }
         return readableDatabase
             .rawQuery("SELECT id,name,cover,rating,year,cat,ext,added,genre,plot FROM movie $where ORDER BY $order LIMIT ? OFFSET ?", args.toTypedArray())
@@ -404,6 +408,16 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
             .use { it.readMovies() }
         val index = found.associateBy { it.streamId }
         return ids.mapNotNull { index[it] }
+    }
+
+    fun availableMovieIds(ids: List<String>): List<String> {
+        val db = readableDatabase
+        return ids.chunked(400).flatMap { batch ->
+            val placeholders = batch.joinToString(",") { "?" }
+            val found = db.rawQuery("SELECT id FROM movie WHERE id IN ($placeholders)", batch.toTypedArray())
+                .use { cursor -> buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+            batch.filter { it in found }
+        }
     }
 
     fun seriesByIds(ids: List<String>): List<Series> {
@@ -602,61 +616,10 @@ class CatalogueDb(context: Context) : SQLiteOpenHelper(context, NAME, null, VERS
         }
     }
 
-    // ------------------------------------------------- upgrade preservation
-
-    private fun readAllPrefs(db: SQLiteDatabase): List<Array<Any?>> = runCatching {
-        db.rawQuery("SELECT id, hidden, sort_order, custom_num, custom_name FROM channel_pref", null).use { c ->
-            buildList {
-                while (c.moveToNext()) add(
-                    arrayOf<Any?>(
-                        c.getString(0), c.getInt(1),
-                        if (c.isNull(2)) null else c.getInt(2),
-                        if (c.isNull(3)) null else c.getInt(3),
-                        c.getString(4)
-                    )
-                )
-            }
-        }
-    }.getOrDefault(emptyList())
-
-    private fun readAllGroups(db: SQLiteDatabase): List<Pair<String, List<String>>> = runCatching {
-        db.rawQuery("SELECT id, name FROM channel_group", null).use { g ->
-            buildList {
-                while (g.moveToNext()) {
-                    val gid = g.getLong(0)
-                    val members = db.rawQuery(
-                        "SELECT channel_id FROM channel_group_member WHERE group_id = ? ORDER BY ord",
-                        arrayOf(gid.toString())
-                    ).use { m -> buildList { while (m.moveToNext()) add(m.getString(0)) } }
-                    add(g.getString(1) to members)
-                }
-            }
-        }
-    }.getOrDefault(emptyList())
-
-    private fun restorePrefs(
-        db: SQLiteDatabase,
-        prefs: List<Array<Any?>>,
-        groups: List<Pair<String, List<String>>>
-    ) {
-        for (p in prefs) {
-            db.execSQL(
-                "INSERT OR REPLACE INTO channel_pref(id,hidden,sort_order,custom_num,custom_name) VALUES(?,?,?,?,?)",
-                p
-            )
-        }
-        for ((name, members) in groups) {
-            val stmt = db.compileStatement("INSERT INTO channel_group(name, ord) VALUES(?, 0)")
-            stmt.bindString(1, name)
-            val gid = stmt.executeInsert()
-            stmt.close()
-            members.forEachIndexed { i, cid ->
-                db.execSQL(
-                    "INSERT OR IGNORE INTO channel_group_member(group_id, channel_id, ord) VALUES(?,?,?)",
-                    arrayOf<Any?>(gid, cid, i)
-                )
-            }
-        }
+    private fun createFilmSortIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX ix_movie_name ON movie(name COLLATE NOCASE)")
+        db.execSQL("CREATE INDEX ix_movie_year ON movie(year DESC)")
+        db.execSQL("CREATE INDEX ix_movie_cat_added ON movie(cat, added DESC)")
     }
 }
 

@@ -5,7 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.aurum.tv.core.ServiceLocator
 import com.aurum.tv.data.*
 import com.aurum.tv.data.epg.EpgStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,6 +58,10 @@ data class UiState(
     val syncing: Boolean = false,
     val syncText: String = "",
     val syncPercent: Int = 0,
+    val filmsAvailable: Int? = null,
+    val filmsImported: Boolean = false,
+    val filmsRevision: Int = 0,
+    val catalogueError: Boolean = false,
     val stats: CatalogueDb.Stats = CatalogueDb.Stats(0, 0, 0, 0, 0, 0),
     val account: Account? = null,
     val loading: Boolean = false,
@@ -85,6 +91,7 @@ class AppState : ViewModel() {
     val playback: StateFlow<PlaybackRequest?> = _playback.asStateFlow()
 
     private val backStack = ArrayDeque<Screen>()
+    private var catalogueJob: Job? = null
     private var epgJob: Job? = null
 
     // ---------------------------------------------------------------- boot
@@ -147,32 +154,45 @@ class AppState : ViewModel() {
      * query, so nothing large is ever resident.
      */
     fun loadCatalogue(force: Boolean = false) {
-        viewModelScope.launch {
-            repo.refreshLocalState()
-            if (!force && repo.isPopulated) {
-                _ui.update {
-                    it.copy(catalogueReady = true, stats = repo.stats, revision = it.revision + 1)
-                }
-                if (prefs.settings.epgAutoLoad && !repo.epg.isReady) refreshEpg()
-                return@launch
+        if (catalogueJob?.isActive == true) return
+        catalogueJob = viewModelScope.launch {
+            _ui.update {
+                it.copy(
+                    syncing = true, syncPercent = 0, syncText = "Starting…",
+                    filmsAvailable = null, filmsImported = false, catalogueError = false,
+                    stats = if (it.catalogueReady) it.stats else it.stats.copy(movies = 0)
+                )
             }
-
-            _ui.update { it.copy(syncing = true, syncPercent = 0, syncText = "Starting…") }
             try {
-                val stats = repo.sync(force) { progress ->
+                val stats = repo.sync(force, onFilmsAvailable = { count, finished ->
+                    _ui.update {
+                        val publishSnapshot = (it.filmsAvailable == null && count > 0) || finished
+                        it.copy(
+                            filmsAvailable = count,
+                            filmsImported = finished,
+                            stats = if (publishSnapshot) repo.stats else it.stats.copy(movies = count),
+                            revision = if (publishSnapshot) it.revision + 1 else it.revision
+                        )
+                    }
+                }) { progress ->
                     _ui.update { it.copy(syncText = progress.text, syncPercent = progress.percent) }
                 }
                 _ui.update {
                     it.copy(
                         syncing = false,
                         catalogueReady = true,
+                        filmsAvailable = null,
+                        filmsImported = true,
+                        filmsRevision = if (it.catalogueReady && force) it.filmsRevision + 1 else it.filmsRevision,
                         stats = stats,
                         epgMatched = repo.epg.matchedCount,
                         revision = it.revision + 1
                     )
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
-                _ui.update { it.copy(syncing = false, error = "Catalogue: ${e.message}") }
+                _ui.update { it.copy(syncing = false, catalogueError = true, error = "Catalogue: ${e.message}") }
             }
 
             if (prefs.settings.epgAutoLoad && !repo.epg.isReady) refreshEpg()
@@ -180,9 +200,14 @@ class AppState : ViewModel() {
     }
 
     fun signOut() {
-        repo.signOut()
         backStack.clear()
-        _ui.value = UiState(screen = Screen.Login)
+        _ui.value = UiState(loadingText = "Signing out…")
+        viewModelScope.launch {
+            catalogueJob?.cancelAndJoin()
+            epgJob?.cancelAndJoin()
+            repo.signOut()
+            _ui.value = UiState(screen = Screen.Login)
+        }
     }
 
     // ----------------------------------------------------------------- EPG
@@ -324,13 +349,13 @@ class AppState : ViewModel() {
         bumpRevision()
     }
 
-    fun playMovie(movie: Movie, detail: TitleDetail? = null) {
+    fun playMovie(movie: Movie, detail: TitleDetail? = repo.cachedMovieDetail(movie.streamId)) {
         val key = "movie:${movie.streamId}"
         val saved = prefs.progressFor(key)
         val extension = detail?.extension ?: movie.extension
         _playback.value = PlaybackRequest(
             type = "movie",
-            title = movie.name,
+            title = detail?.name?.takeIf(String::isNotBlank) ?: movie.name,
             subtitle = listOfNotNull(movie.year, detail?.genre?.split(",")?.firstOrNull()?.trim())
                 .joinToString(" · "),
             url = repo.movieUrl(movie, extension),

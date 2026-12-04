@@ -197,21 +197,22 @@ class XtreamClient(
 
     suspend fun vodInfo(streamId: String): TitleDetail? {
         val root = call("action" to "get_vod_info", "vod_id" to streamId).asObject() ?: return null
-        val info = root["info"].asObject() ?: return null
+        val info = root["info"].asObject()
         val data = root["movie_data"].asObject()
+        if (info.isNullOrEmpty() && data.isNullOrEmpty()) return null
         return TitleDetail(
-            name = data?.string("name") ?: info.string("name") ?: "",
-            plot = info.string("plot", "description"),
-            cast = info.string("cast", "actors"),
-            director = info.string("director"),
-            genre = info.string("genre"),
-            releaseDate = info.string("releasedate", "release_date"),
-            rating = info.double("rating"),
-            durationSeconds = info.int("duration_secs"),
-            cover = info.string("movie_image", "cover_big"),
-            backdrop = info["backdrop_path"].firstImage(),
+            name = data?.string("name") ?: info?.string("name").orEmpty(),
+            plot = info?.string("plot", "description"),
+            cast = info?.string("cast", "actors"),
+            director = info?.string("director"),
+            genre = info?.string("genre"),
+            releaseDate = info?.string("releasedate", "release_date"),
+            rating = info?.double("rating") ?: 0.0,
+            durationSeconds = info?.int("duration_secs") ?: 0,
+            cover = info?.string("movie_image", "cover_big") ?: data?.string("stream_icon"),
+            backdrop = info?.get("backdrop_path").firstImage(),
             extension = data?.string("container_extension"),
-            trailer = info.string("youtube_trailer")
+            trailer = info?.string("youtube_trailer")
         )
     }
 

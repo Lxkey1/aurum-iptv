@@ -2,7 +2,9 @@ package com.aurum.tv.data
 
 import android.util.JsonReader
 import android.util.JsonToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.InputStreamReader
@@ -23,50 +25,98 @@ object StreamingIngest {
     suspend fun syncAll(
         client: XtreamClient,
         db: CatalogueDb,
+        progressive: Boolean,
+        onFilmsAvailable: (count: Int, finished: Boolean) -> Unit,
         onProgress: (Progress) -> Unit
     ): CatalogueDb.Stats = withContext(Dispatchers.IO) {
-
-        // Categories are small; fetch them up front so the ingest can be one pass.
         onProgress(Progress("Fetching categories…", 2))
-        val liveCats = runCatching { client.liveCategories() }.getOrDefault(emptyList())
-        val vodCats = runCatching { client.vodCategories() }.getOrDefault(emptyList())
-        val seriesCats = runCatching { client.seriesCategories() }.getOrDefault(emptyList())
+        val vodCats = categoriesOrEmpty { client.vodCategories() }
+        val checkActive = { ensureActive() }
 
-        db.replaceAll { ingest ->
+        if (progressive) {
+            ensureActive()
+            db.appendInitialFilms(reset = true) { ingest ->
+                vodCats.forEachIndexed { i, c -> ingest.category("movie", c.id, c.name, i) }
+            }
+            onProgress(Progress("Loading films…", 5))
+            val batch = ArrayList<Movie>(1000)
+            var available = 0
+            var batchSize = 60
+            fun publishBatch() {
+                if (batch.isEmpty()) return
+                ensureActive()
+                available += db.appendInitialFilms { ingest -> batch.forEach(ingest::movie) }
+                batch.clear()
+                batchSize = 1000
+                onFilmsAvailable(available, false)
+                onProgress(Progress("Films — $available available", 5 + (available / 3000).coerceAtMost(50)))
+            }
+            streamArray(client, client.apiUrl("action" to "get_vod_streams")) { reader, _ ->
+                ensureActive()
+                readMovie(reader)?.let(batch::add)
+                if (batch.size >= batchSize) publishBatch()
+            }
+            publishBatch()
+            ensureActive()
+            onFilmsAvailable(available, true)
+        }
+
+        val liveCats = categoriesOrEmpty { client.liveCategories() }
+        val seriesCats = categoriesOrEmpty { client.seriesCategories() }
+
+        val loadRemaining: (CatalogueDb.Ingest) -> Unit = { ingest ->
             liveCats.forEachIndexed { i, c -> ingest.category("live", c.id, c.name, i) }
-            vodCats.forEachIndexed { i, c -> ingest.category("movie", c.id, c.name, i) }
             seriesCats.forEachIndexed { i, c -> ingest.category("series", c.id, c.name, i) }
 
-            onProgress(Progress("Loading channels…", 8))
+            val channelStart = if (progressive) 56 else 8
+            onProgress(Progress("Loading channels…", channelStart))
             streamArray(client, client.apiUrl("action" to "get_live_streams")) { reader, index ->
+                checkActive()
                 readChannel(reader, index)?.let(ingest::channel)
-                if (ingest.channels % 2000 == 0) {
-                    onProgress(Progress("Channels — ${ingest.channels}", 8 + (ingest.channels / 3000).coerceAtMost(17)))
+                if ((index + 1) % 2000 == 0) {
+                    onProgress(Progress("Channels — ${ingest.channels}", channelStart + (ingest.channels / 3000).coerceAtMost(15)))
                 }
             }
 
-            onProgress(Progress("Loading films…", 28))
-            streamArray(client, client.apiUrl("action" to "get_vod_streams")) { reader, _ ->
-                readMovie(reader)?.let(ingest::movie)
-                if (ingest.movies % 5000 == 0) {
-                    onProgress(Progress("Films — ${ingest.movies}", 28 + (ingest.movies / 4000).coerceAtMost(40)))
+            if (!progressive) {
+                vodCats.forEachIndexed { i, c -> ingest.category("movie", c.id, c.name, i) }
+                onProgress(Progress("Loading films…", 28))
+                streamArray(client, client.apiUrl("action" to "get_vod_streams")) { reader, index ->
+                    checkActive()
+                    readMovie(reader)?.let(ingest::movie)
+                    if ((index + 1) % 5000 == 0) {
+                        onProgress(Progress("Films — ${ingest.movies}", 28 + (ingest.movies / 4000).coerceAtMost(40)))
+                    }
                 }
             }
 
             onProgress(Progress("Loading box sets…", 72))
-            streamArray(client, client.apiUrl("action" to "get_series")) { reader, _ ->
+            streamArray(client, client.apiUrl("action" to "get_series")) { reader, index ->
+                checkActive()
                 readSeries(reader)?.let(ingest::series)
-                if (ingest.seriesCount % 2000 == 0) {
+                if ((index + 1) % 2000 == 0) {
                     onProgress(Progress("Box sets — ${ingest.seriesCount}", 72 + (ingest.seriesCount / 2000).coerceAtMost(20)))
                 }
             }
 
+            checkActive()
             onProgress(Progress("Indexing…", 95))
         }
+        ensureActive()
+        if (progressive) db.finishInitialImport(loadRemaining) else db.replaceAll(loadRemaining)
 
         onProgress(Progress("Ready", 100))
         db.stats()
     }
+
+    private suspend fun categoriesOrEmpty(fetch: suspend () -> List<Category>): List<Category> =
+        try {
+            fetch()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
 
     /**
      * Opens [url] and hands each element of the top-level array to [onItem].

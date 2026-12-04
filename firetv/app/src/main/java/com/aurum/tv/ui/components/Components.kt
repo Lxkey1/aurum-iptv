@@ -81,7 +81,6 @@ fun TvButton(
                 RoundedCornerShape(12.dp)
             )
             .onFocusChangedCompat { focused = it }
-            .focusable(enabled)
             .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 22.dp, vertical = 13.dp)
     ) {
@@ -159,7 +158,6 @@ fun TvChip(
                 RoundedCornerShape(50)
             )
             .onFocusChangedCompat { focused = it }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 18.dp, vertical = 9.dp)
     ) {
@@ -200,7 +198,6 @@ fun PosterCard(
             .width(width)
             .scale(scale)
             .onFocusChangedCompat { focused = it }
-            .focusable()
             .clickable { onClick() }
     ) {
         Box(

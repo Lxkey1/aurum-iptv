@@ -15,6 +15,7 @@ const source = path.join(__dirname, '..', 'app', 'src', 'main', 'java', 'com', '
 const src = fs.readFileSync(source, 'utf8');
 
 const onCreate = src.slice(src.indexOf('override fun onCreate'), src.indexOf('override fun onUpgrade'));
+const filmIndexes = src.slice(src.indexOf('private fun createFilmSortIndexes'), src.indexOf('data class CategoryCount'));
 
 // Match execSQL("""..."""), then execSQL("...")
 const statements = [];
@@ -22,7 +23,7 @@ const tripleQuoted = /execSQL\(\s*"""([\s\S]*?)"""/g;
 const singleQuoted = /execSQL\(\s*"([^"\n]+)"\s*\)/g;
 let m;
 while ((m = tripleQuoted.exec(onCreate))) statements.push(m[1].trim());
-while ((m = singleQuoted.exec(onCreate))) statements.push(m[1].trim());
+while ((m = singleQuoted.exec(onCreate + filmIndexes))) statements.push(m[1].trim());
 
 console.log(`extracted ${statements.length} DDL statements from onCreate()\n`);
 
@@ -134,7 +135,7 @@ check('titleCount(movie)', 'SELECT COUNT(*) AS n FROM movie WHERE cat = ?', ['10
 
 check(
   'movies() sorted by recency',
-  'SELECT id,name,cover,rating,year,cat,ext,added,genre,plot FROM movie ORDER BY added DESC LIMIT ? OFFSET ?',
+  'SELECT id,name,cover,rating,year,cat,ext,added,genre,plot FROM movie ORDER BY added DESC, rowid ASC LIMIT ? OFFSET ?',
   [60, 0],
   (r) => r.length === 1
 );
@@ -153,6 +154,38 @@ try {
   failures += 1;
   console.log(`  FAIL setHidden upsert: ${err.message}`);
 }
+
+// Stream a catalogue at Fire TV scale. A repeated provider id must leave the
+// first page in place, and a newly populated category must be pageable.
+const pageByProvider = 'SELECT id FROM movie WHERE cat = ? ORDER BY rowid ASC LIMIT ? OFFSET ?';
+const insertBatch = db.prepare(`
+  WITH RECURSIVE films(i) AS (VALUES(CAST(? AS INTEGER)) UNION ALL SELECT i + 1 FROM films WHERE i < ?)
+  INSERT OR IGNORE INTO movie(id, name, cat, year, added)
+  SELECT 'fixture-' || i, printf('Film %06d', i), CASE WHEN i <= 60 THEN 'early' ELSE 'later' END,
+         '2024', i FROM films
+`);
+db.exec('BEGIN');
+insertBatch.run(1, 60);
+db.exec('COMMIT');
+check('first film page visible before completion', pageByProvider, ['early', 60, 0],
+  (r) => r.length === 60 && r[0].id === 'fixture-1' && r[59].id === 'fixture-60');
+check('partial catalogue has no completion marker', "SELECT value FROM meta WHERE key='updatedAt'", [],
+  (r) => r.length === 0);
+for (let first = 61; first <= 140000; first += 1000) {
+  db.exec('BEGIN');
+  insertBatch.run(first - 1, Math.min(first + 999, 140000));
+  db.exec('COMMIT');
+}
+check('appending duplicates preserves the first page', pageByProvider, ['early', 60, 0],
+  (r) => r.length === 60 && r[0].id === 'fixture-1' && r[59].id === 'fixture-60');
+check('later category has a stable second page', pageByProvider, ['later', 60, 60],
+  (r) => r.length === 60 && r[0].id === 'fixture-121' && r[59].id === 'fixture-180');
+check('140,000 imported films', "SELECT COUNT(*) n FROM movie WHERE id LIKE 'fixture-%'", [],
+  (r) => r[0].n === 140000);
+check('large alphabetical browse uses its index',
+  'EXPLAIN QUERY PLAN SELECT id, name FROM movie ORDER BY name COLLATE NOCASE ASC, rowid ASC LIMIT ? OFFSET ?',
+  [60, 0], (r) => r.some((step) => step.detail.includes('ix_movie_name')) &&
+    r.every((step) => !step.detail.includes('TEMP B-TREE')));
 
 console.log(`\n${failures === 0 ? 'ANDROID SQL VERIFIED' : `${failures} FAILURE(S)`}`);
 process.exit(failures ? 1 : 0);

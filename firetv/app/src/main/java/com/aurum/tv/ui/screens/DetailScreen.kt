@@ -24,6 +24,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurum.tv.data.Episode
@@ -36,32 +39,37 @@ import com.aurum.tv.ui.AurumIcons
 import com.aurum.tv.ui.components.*
 import com.aurum.tv.ui.theme.Aurum
 import com.aurum.tv.util.*
+import kotlinx.coroutines.launch
 
 @Composable
 fun MovieDetailScreen(state: AppState, movie: Movie) {
-    var detail by remember(movie.streamId) { mutableStateOf<TitleDetail?>(null) }
-    var loading by remember(movie.streamId) { mutableStateOf(true) }
+    var detail by remember(movie.streamId) { mutableStateOf(state.repo.cachedMovieDetail(movie.streamId)) }
+    var loadingDetails by remember(movie.streamId) { mutableStateOf(detail == null) }
+    var refreshing by remember(movie.streamId) { mutableStateOf(false) }
+    var refreshMessage by remember(movie.streamId) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(movie.streamId) {
         detail = state.repo.movieDetail(movie.streamId)
-        loading = false
+        loadingDetails = false
     }
 
     val saved = state.prefs.progressFor("movie:${movie.streamId}")
     var favourite by remember(movie.streamId) {
         mutableStateOf(state.prefs.isFavourite("movie", movie.streamId))
     }
-    val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(loading) { if (!loading) runCatching { focusRequester.requestFocus() } }
+    val focusRequester = remember(movie.streamId) { FocusRequester() }
+    LaunchedEffect(movie.streamId) { focusRequester.requestFocus() }
 
     DetailScaffold(
         title = detail?.name?.takeIf { it.isNotEmpty() } ?: movie.name,
         backdrop = detail?.backdrop ?: detail?.cover ?: movie.cover,
         poster = detail?.cover ?: movie.cover,
         chips = buildList {
-            movie.year?.let { add(it) }
+            (detail?.releaseDate?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) } ?: movie.year)
+                ?.let { add(it) }
             detail?.durationSeconds?.takeIf { it > 0 }?.let { add(runtimeLabel(it)) }
-            ratingLabel(detail?.rating ?: movie.rating)?.let { add("★ $it") }
+            (ratingLabel(detail?.rating ?: 0.0) ?: ratingLabel(movie.rating))?.let { add("★ $it") }
             add((detail?.extension ?: movie.extension).uppercase())
         },
         plot = plainText(detail?.plot ?: movie.plot).ifEmpty { "No synopsis was supplied for this title." },
@@ -92,6 +100,32 @@ fun MovieDetailScreen(state: AppState, movie: Movie) {
             ) { favourite = state.toggleFavourite("movie", movie.streamId) }
         },
         body = {
+            Row(
+                Modifier.padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TvButton("Refresh film", icon = AurumIcons.Refresh) {
+                    if (!refreshing && !loadingDetails) {
+                        refreshing = true
+                        refreshMessage = "Refreshing film…"
+                        scope.launch {
+                            val updated = state.repo.movieDetail(movie.streamId, refresh = true)
+                            if (updated != null) detail = updated
+                            refreshMessage = if (updated != null) "Film updated" else "Couldn’t refresh film. Try again."
+                            refreshing = false
+                        }
+                    }
+                }
+                (refreshMessage ?: "Loading details…".takeIf { loadingDetails })?.let { message ->
+                    Text(
+                        message,
+                        color = Aurum.Text3,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+            }
             if (saved != null && saved.duration > 0) {
                 Column(Modifier.padding(top = 20.dp).width(520.dp)) {
                     Box(

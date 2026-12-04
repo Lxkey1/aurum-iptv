@@ -119,6 +119,12 @@ adb install -r app-release.apk
 
 Find the IP under **Settings → My Fire TV → About → Network**, and enable **ADB debugging** in Developer Options first.
 
+### Updating on Fire TV
+
+In Aurum TV, open **Settings → App updates → Check for updates**. Choose **Install version** when a newer release is available, then confirm in the Fire TV installer. If Fire TV asks for permission, allow **Aurum TV** under **Install unknown apps**, return to Aurum TV and select **Install version** again.
+
+Builds without the **App updates** card need a one-time sideload of a newer APK. In-place updates require the same signing key as the installed app.
+
 ### Building it yourself
 
 Needs the Android SDK and a JDK 17+ (Android Studio's bundled JBR is fine).
@@ -133,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File scripts/make-keystore.ps1
 
 The APK appears at `firetv/app/build/outputs/apk/release/app-release.apk`.
 
-If you skip the keystore step the release build falls back to the debug key — it still installs on a Fire TV perfectly well.
+If you skip the keystore step, the release build uses the local debug key. To publish an update, build with the original release key, increase `versionCode` and `versionName`, and attach the APK as `AurumTV-<version>.apk` to a stable GitHub release tagged `v<version>`. For example, tag version 1.2.0 as `v1.2.0` and attach `AurumTV-1.2.0.apk`.
 
 Set `sdk.dir` in `firetv/local.properties` if Gradle cannot find your SDK:
 

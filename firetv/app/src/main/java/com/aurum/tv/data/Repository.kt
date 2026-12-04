@@ -1,6 +1,7 @@
 package com.aurum.tv.data
 
 import com.aurum.tv.data.epg.EpgStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -71,14 +72,16 @@ class Repository(
         return result
     }
 
-    fun signOut() {
-        secure.clear()
-        account = null
-        detailCache.clear()
-        epg.clear()
-        db.replaceAll { }          // empty the catalogue
-        db.resetChannelPrefs()
-        refreshLocalState()
+    suspend fun signOut() = syncLock.withLock {
+        withContext(Dispatchers.IO) {
+            secure.clear()
+            account = null
+            synchronized(detailCache) { detailCache.clear() }
+            epg.clear()
+            db.replaceAll { }
+            db.resetChannelPrefs()
+            refreshLocalState()
+        }
     }
 
     // ------------------------------------------------------------- catalogue
@@ -86,27 +89,37 @@ class Repository(
     /** Streams the whole catalogue from the provider into SQLite. */
     suspend fun sync(
         force: Boolean = false,
+        onFilmsAvailable: (count: Int, finished: Boolean) -> Unit = { _, _ -> },
         onProgress: (StreamingIngest.Progress) -> Unit = {}
     ): CatalogueDb.Stats = syncLock.withLock {
-        if (!force && !db.stats().isEmpty) {
+        withContext(Dispatchers.IO) {
+            val before = db.stats()
+            val progressive = before.updatedAt == 0L || before.isEmpty
+            if (!force && !progressive) {
+                refreshLocalState()
+                return@withContext stats
+            }
+            var publishedFirstFilms = false
+            StreamingIngest.syncAll(client, db, progressive, { count, finished ->
+                if (!publishedFirstFilms || finished) {
+                    refreshLocalState(includeEmptyFilmCategories = !finished)
+                    publishedFirstFilms = true
+                }
+                onFilmsAvailable(count, finished)
+            }, onProgress)
             refreshLocalState()
-            return@withLock stats
+            if (epg.isReady) epg.mapChannels(db.epgMappingRows())
+            stats
         }
-        StreamingIngest.syncAll(client, db, onProgress)
-        refreshLocalState()
-        if (epg.isReady) epg.mapChannels(db.epgMappingRows())
-        stats
     }
 
-    fun refreshLocalState() {
+    fun refreshLocalState(includeEmptyFilmCategories: Boolean = false) {
         stats = db.stats()
         liveCategories = db.categories("live")
-        movieCategories = db.categories("movie")
+        movieCategories = db.categories("movie", includeEmpty = includeEmptyFilmCategories)
         seriesCategories = db.categories("series")
         groups = db.groups()
     }
-
-    val isPopulated: Boolean get() = !stats.isEmpty
 
     // ---------------------------------------------------------------- paging
 
@@ -149,6 +162,9 @@ class Repository(
 
     suspend fun moviesByIds(ids: List<String>): List<Movie> =
         withContext(Dispatchers.IO) { db.moviesByIds(ids) }
+
+    suspend fun availableMovieIds(ids: List<String>): List<String> =
+        withContext(Dispatchers.IO) { db.availableMovieIds(ids) }
 
     suspend fun seriesByIds(ids: List<String>): List<Series> =
         withContext(Dispatchers.IO) { db.seriesByIds(ids) }
@@ -204,21 +220,30 @@ class Repository(
 
     // ---------------------------------------------------------------- detail
 
-    suspend fun movieDetail(streamId: String): TitleDetail? {
-        (detailCache["movie:$streamId"] as? TitleDetail)?.let { return it }
-        val detail = runCatching { client.vodInfo(streamId) }.getOrNull() ?: return null
+    fun cachedMovieDetail(streamId: String): TitleDetail? =
+        synchronized(detailCache) { detailCache["movie:$streamId"] as? TitleDetail }
+
+    suspend fun movieDetail(streamId: String, refresh: Boolean = false): TitleDetail? {
+        if (!refresh) cachedMovieDetail(streamId)?.let { return it }
+        val detail = try {
+            client.vodInfo(streamId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return null
         cacheDetail("movie:$streamId", detail)
         return detail
     }
 
     suspend fun seriesDetail(seriesId: String): SeriesDetail? {
-        (detailCache["series:$seriesId"] as? SeriesDetail)?.let { return it }
+        synchronized(detailCache) { detailCache["series:$seriesId"] as? SeriesDetail }?.let { return it }
         val detail = runCatching { client.seriesInfo(seriesId) }.getOrNull() ?: return null
         cacheDetail("series:$seriesId", detail)
         return detail
     }
 
-    private fun cacheDetail(key: String, value: Any) {
+    private fun cacheDetail(key: String, value: Any) = synchronized(detailCache) {
         detailCache[key] = value
         while (detailCache.size > 30) {
             val oldest = detailCache.keys.firstOrNull() ?: break
